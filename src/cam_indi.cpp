@@ -99,6 +99,7 @@ private:
     INumber *binning_x;
     INumber *binning_y;
     ISwitchVectorProperty *video_prop;
+    INumberVectorProperty *streaming_exposure_prop;
     ITextVectorProperty *camera_port;
     INDI::BaseDevice camera_device;
     INumberVectorProperty *pulseGuideNS_prop;
@@ -141,6 +142,8 @@ private:
     wxString INDICameraBlobName;
     bool INDICameraForceVideo;
     bool INDICameraForceExposure;
+    bool INDICameraStreamLatest;  // "latest frame wins" streaming mode
+    int m_captureCount;           // counts Capture() calls since InitCapture
     wxRect m_roi;
 
     bool ConnectToDriver(RunInBg *ctx);
@@ -152,6 +155,9 @@ private:
     bool ReadFITS(CapturedFrame *cf, usImage& img, bool takeSubframe, const wxRect& subframe);
     bool StackStream(CapturedFrame *cf);
     void SendBinning();
+
+    // Stop video stream and wake up blocked waitFrame()
+    void StopVideoStream();
 
     // Update the last frame, discarding any missed frame
     void updateLastFrame(IBLOB *bp);
@@ -181,6 +187,7 @@ public:
     void ShowPropertyDialog() override;
 
     bool Capture(usImage& img, const CaptureParams& captureParams) override;
+    void InitCapture() override;
 
     bool ST4PulseGuideScope(int direction, int duration) override;
     bool ST4HasNonGuiMove() override;
@@ -197,6 +204,8 @@ CameraINDI::CameraINDI() : sync_cond(sync_lock), m_lastFrame_cond(m_lastFrame_lo
     INDICameraCCD = pConfig->Profile.GetLong("/indi/INDIcam_ccd", 0);
     INDICameraForceVideo = pConfig->Profile.GetBoolean("/indi/INDIcam_forcevideo", false);
     INDICameraForceExposure = pConfig->Profile.GetBoolean("/indi/INDIcam_forceexposure", false);
+    INDICameraStreamLatest = pConfig->Profile.GetBoolean("/indi/INDIcam_streamlatest", false);
+    m_captureCount = 0;
     Name = wxString::Format("INDI Camera [%s]", INDICameraName);
     SetCCDdevice();
     PropertyDialogType = PROPDLG_ANY;
@@ -223,6 +232,7 @@ void CameraINDI::ClearStatus()
     ccdinfo_prop = nullptr;
     binning_prop = nullptr;
     video_prop = nullptr;
+    streaming_exposure_prop = nullptr;
     camera_port = nullptr;
     pulseGuideNS_prop = nullptr;
     pulseGuideEW_prop = nullptr;
@@ -430,11 +440,51 @@ void CameraINDI::updateProperty(INDI::Property property)
         if (INDIConfig::Verbose())
             Debug.Write(wxString::Format("INDI Camera Received BLOB %s len=%d size=%d\n", bp->name, bp->bloblen, bp->size));
 
-        if (expose_prop && !INDICameraForceVideo)
+        if (expose_prop && !INDICameraForceVideo && !INDICameraStreamLatest)
         {
             if (bp->name == INDICameraBlobName)
             {
                 updateLastFrame(bp);
+            }
+        }
+        else if (INDICameraStreamLatest && video_prop)
+        {
+            // Latest-frame-wins streaming mode: deliver the latest stream frame directly.
+            // If the video stream hasn't started yet, accept FITS BLOBs as normal frames.
+            ISwitch *v_on = has_old_videoprop
+                ? IUFindSwitch(video_prop, "ON")
+                : IUFindSwitch(video_prop, "STREAM_ON");
+            bool streamActive = (v_on && v_on->s == ISS_ON);
+
+            if (!streamActive)
+            {
+                // Stream not started yet -- accept normal exposure BLOB
+                if (bp->name == INDICameraBlobName)
+                    updateLastFrame(bp);
+            }
+            else
+            {
+                // Stream is active -- filter by format/size to distinguish stream from exposure BLOBs
+                bool isStreamFrame = (bp->format[0] != '\0' &&
+                                      strstr(bp->format, "stream") != nullptr);
+                if (!isStreamFrame && m_maxSize.x > 0 && m_maxSize.y > 0)
+                {
+                    unsigned int rawSize = m_maxSize.x * m_maxSize.y / (HwBinning * HwBinning);
+                    isStreamFrame = ((unsigned int)bp->size == rawSize ||
+                                     (unsigned int)bp->size == rawSize * 2 ||
+                                     (unsigned int)bp->size == rawSize * 3);
+                }
+
+                if (isStreamFrame)
+                {
+                    updateLastFrame(bp);
+                }
+                else
+                {
+                    if (INDIConfig::Verbose())
+                        Debug.Write(wxString::Format("INDI Camera: ignoring exposure BLOB in streaming mode "
+                                                     "(size=%d format=%s)\n", bp->size, bp->format));
+                }
             }
         }
         else if (video_prop)
@@ -555,6 +605,20 @@ void CameraINDI::newProperty(INDI::Property property)
 
         video_prop = property.getSwitch();
         has_old_videoprop = true;
+    }
+    else if (PropName == INDICameraCCDCmd + "STREAMING_EXPOSURE" && Proptype == INDI_NUMBER)
+    {
+        if (INDIConfig::Verbose())
+            Debug.Write(wxString::Format("INDI Camera Found STREAMING_EXPOSURE for %s %s\n",
+                                         property.getDeviceName(), PropName));
+        streaming_exposure_prop = property.getNumber();
+    }
+    else if (PropName == "STREAMING_EXPOSURE" && Proptype == INDI_NUMBER)
+    {
+        if (INDIConfig::Verbose())
+            Debug.Write(wxString::Format("INDI Camera Found STREAMING_EXPOSURE for %s %s\n",
+                                         property.getDeviceName(), PropName));
+        streaming_exposure_prop = property.getNumber();
     }
     else if (PropName == "DEVICE_PORT" && Proptype == INDI_TEXT)
     {
@@ -794,6 +858,7 @@ void CameraINDI::CameraSetup()
     indiDlg.INDIDevCCD = INDICameraCCD;
     indiDlg.INDIForceVideo = INDICameraForceVideo;
     indiDlg.INDIForceExposure = INDICameraForceExposure;
+    indiDlg.INDIStreamLatest = INDICameraStreamLatest;
     // initialize with actual values
     indiDlg.SetSettings();
     // try to connect to server
@@ -808,12 +873,14 @@ void CameraINDI::CameraSetup()
         INDICameraCCD = indiDlg.INDIDevCCD;
         INDICameraForceVideo = indiDlg.INDIForceVideo;
         INDICameraForceExposure = indiDlg.INDIForceExposure;
+        INDICameraStreamLatest = indiDlg.INDIStreamLatest;
         pConfig->Profile.SetString("/indi/INDIhost", INDIhost);
         pConfig->Profile.SetLong("/indi/INDIport", INDIport);
         pConfig->Profile.SetString("/indi/INDIcam", INDICameraName);
         pConfig->Profile.SetLong("/indi/INDIcam_ccd", INDICameraCCD);
         pConfig->Profile.SetBoolean("/indi/INDIcam_forcevideo", INDICameraForceVideo);
         pConfig->Profile.SetBoolean("/indi/INDIcam_forceexposure", INDICameraForceExposure);
+        pConfig->Profile.SetBoolean("/indi/INDIcam_streamlatest", INDICameraStreamLatest);
         Name = INDICameraName;
         SetCCDdevice();
     }
@@ -982,6 +1049,58 @@ void CameraINDI::SendBinning()
     m_curBinning = HwBinning;
 }
 
+void CameraINDI::StopVideoStream()
+{
+    if (!video_prop)
+        return;
+
+    ISwitch *v_on;
+    ISwitch *v_off;
+    if (has_old_videoprop)
+    {
+        v_on = IUFindSwitch(video_prop, "ON");
+        v_off = IUFindSwitch(video_prop, "OFF");
+    }
+    else
+    {
+        v_on = IUFindSwitch(video_prop, "STREAM_ON");
+        v_off = IUFindSwitch(video_prop, "STREAM_OFF");
+    }
+
+    if (v_on->s == ISS_ON)
+    {
+        v_on->s = ISS_OFF;
+        v_off->s = ISS_ON;
+        sendNewSwitch(video_prop);
+        Debug.Write("INDI Camera: stopped video stream\n");
+    }
+
+    // Wake up the worker thread if it's blocked in waitFrame()
+    {
+        wxMutexLocker lck(m_lastFrame_lock);
+        m_lastFrame_cond.Broadcast();
+    }
+}
+
+void CameraINDI::InitCapture()
+{
+    m_captureCount = 0;
+
+    // Clean up any active video stream from a previous capture cycle
+    if (video_prop)
+    {
+        ISwitch *v_on = has_old_videoprop
+            ? IUFindSwitch(video_prop, "ON")
+            : IUFindSwitch(video_prop, "STREAM_ON");
+
+        if (v_on && v_on->s == ISS_ON)
+        {
+            Debug.Write("INDI Camera: InitCapture cleaning up video stream\n");
+            StopVideoStream();
+        }
+    }
+}
+
 bool CameraINDI::Capture(usImage& img, const CaptureParams& captureParams)
 {
     if (!Connected)
@@ -993,7 +1112,16 @@ bool CameraINDI::Capture(usImage& img, const CaptureParams& captureParams)
     wxRect subframe(captureParams.subframe);
 
     // we can set the exposure time directly in the camera
-    if (expose_prop && !INDICameraForceVideo)
+    Debug.Write(wxString::Format("INDI Camera Capture: expose_prop=%d ForceVideo=%d StreamLatest=%d count=%d\n",
+                                 expose_prop != nullptr, INDICameraForceVideo, INDICameraStreamLatest, m_captureCount));
+    m_captureCount++;
+
+    // Streaming activates from the 3rd Capture() call onward. The first two
+    // calls use normal exposures. This ensures single captures (which PHD2
+    // internally loops for a few frames) never enter the streaming path.
+    bool useStreaming = INDICameraStreamLatest && m_captureCount > 2;
+
+    if (expose_prop && !INDICameraForceVideo && !useStreaming)
     {
         if (binning_prop && HwBinning != m_curBinning)
         {
@@ -1146,6 +1274,154 @@ bool CameraINDI::Capture(usImage& img, const CaptureParams& captureParams)
         pFrame->Alert(wxString::Format(_("Unknown image format: %s"), wxString::FromAscii(frame->m_format)));
         delete frame;
         return true;
+    }
+    else if (useStreaming && video_prop)
+    {
+        // Latest-frame-wins streaming mode: camera streams continuously,
+        // we grab the latest frame at the configured exposure time.
+
+        first_frame = false;
+
+        if (binning_prop && HwBinning != m_curBinning)
+        {
+            SendBinning();
+            if (HwBinning == 1)
+                FrameSize.Set(m_maxSize.x, m_maxSize.y);
+            else
+                FrameSize = UNDEFINED_FRAME_SIZE;
+        }
+
+        // Start streaming if not already active
+        ISwitch *v_on;
+        ISwitch *v_off;
+        if (has_old_videoprop)
+        {
+            v_on = IUFindSwitch(video_prop, "ON");
+            v_off = IUFindSwitch(video_prop, "OFF");
+        }
+        else
+        {
+            v_on = IUFindSwitch(video_prop, "STREAM_ON");
+            v_off = IUFindSwitch(video_prop, "STREAM_OFF");
+        }
+
+        if (v_on->s != ISS_ON)
+        {
+            // Set streaming exposure when starting the stream
+            if (streaming_exposure_prop)
+            {
+                double streamExp = (double) duration / 1000.0;
+                streaming_exposure_prop->np->value = streamExp;
+                sendNewNumber(streaming_exposure_prop);
+            }
+
+            v_on->s = ISS_ON;
+            v_off->s = ISS_OFF;
+            sendNewSwitch(video_prop);
+
+            Debug.Write("INDI Camera: started video stream for latest-frame-wins mode\n");
+        }
+
+        // Discard any stale frame
+        updateLastFrame(nullptr);
+
+        // Wait for the next stream frame, checking for stop/terminate periodically
+        unsigned long waitTime = duration + GetTimeoutMs();
+        CapturedFrame *frame = nullptr;
+        wxStopWatch timer;
+        timer.Start();
+
+        while (!(frame = waitFrame(500)))
+        {
+            if (WorkerThread::TerminateRequested() || WorkerThread::StopRequested())
+            {
+                StopVideoStream();
+                return true;
+            }
+            if (timer.Time() >= (long)waitTime)
+                break;  // timeout
+        }
+
+        if (!frame)
+        {
+            // Timeout -- stop the stream and disconnect
+            StopVideoStream();
+            DisconnectWithAlert(CAPT_FAIL_TIMEOUT);
+            return true;
+        }
+
+        // Process the stream frame
+        if (strcmp(frame->m_format, ".fits") == 0)
+        {
+            if (!ReadFITS(frame, img, false, wxRect()))
+            {
+                delete frame;
+                if (options & CAPTURE_SUBTRACT_DARK)
+                    SubtractDark(img);
+                return false;
+            }
+            delete frame;
+            return true;
+        }
+
+        // Raw stream frame -- convert to usImage directly
+        // Supports 8-bit mono, 16-bit mono (RAW16), and 8-bit RGB
+        if (FrameSize == UNDEFINED_FRAME_SIZE)
+            FrameSize.Set(m_maxSize.x / HwBinning, m_maxSize.y / HwBinning);
+
+        if (img.Init(FrameSize))
+        {
+            delete frame;
+            DisconnectWithAlert(CAPT_FAIL_MEMORY);
+            return true;
+        }
+
+        unsigned int totalPx = FrameSize.x * FrameSize.y;
+        const unsigned char *src = (const unsigned char *) frame->m_data;
+
+        if (frame->m_size == totalPx)
+        {
+            // 8-bit mono
+            unsigned short *dst = img.ImageData;
+            for (unsigned int i = 0; i < totalPx; i++)
+                dst[i] = (unsigned short) src[i];
+        }
+        else if (frame->m_size == totalPx * 2)
+        {
+            // 16-bit mono (RAW16) -- direct copy
+            memcpy(img.ImageData, frame->m_data, totalPx * sizeof(unsigned short));
+        }
+        else if (frame->m_size == totalPx * 3)
+        {
+            // 8-bit RGB -- extract luminance
+            unsigned short *dst = img.ImageData;
+            for (unsigned int i = 0; i < totalPx; i++)
+            {
+                unsigned int r = src[i * 3];
+                unsigned int g = src[i * 3 + 1];
+                unsigned int b = src[i * 3 + 2];
+                dst[i] = (unsigned short)((77 * r + 150 * g + 29 * b) >> 8);
+            }
+        }
+        else
+        {
+            Debug.Write(wxString::Format("INDI Camera: stream frame size mismatch: got %d, expected %u, %u, or %u\n",
+                                         frame->m_size, totalPx, totalPx * 2, totalPx * 3));
+            delete frame;
+            return true;
+        }
+
+        delete frame;
+
+        if (options & CAPTURE_SUBTRACT_DARK)
+            SubtractDark(img);
+
+        // If stop was requested while we were processing this frame,
+        // stop the video stream now so it doesn't keep running idle.
+        if (WorkerThread::StopRequested())
+            StopVideoStream();
+
+        return false;
     }
     else if (video_prop)
     {

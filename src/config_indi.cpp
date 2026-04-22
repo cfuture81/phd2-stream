@@ -131,6 +131,7 @@ INDIConfig::INDIConfig(wxWindow *parent, const wxString& title, IndiDevType devt
 
     forcevideo = nullptr;
     forceexposure = nullptr;
+    streamlatest = nullptr;
     if (dev_type == INDI_TYPE_CAMERA)
     {
         ++pos;
@@ -143,6 +144,13 @@ INDIConfig::INDIConfig(wxWindow *parent, const wxString& title, IndiDevType devt
         forceexposure = new wxCheckBox(this, wxID_ANY, _("Camera does not support streaming"));
         forceexposure->SetToolTip(_("Force the use of exposure time for cameras that do not support streaming."));
         gbs->Add(forceexposure, POS(pos, 0), SPAN(1, 2), sizerTextFlags, border);
+
+        ++pos;
+        streamlatest = new wxCheckBox(this, wxID_ANY, _("Use streaming (latest frame wins)"));
+        streamlatest->SetToolTip(_("Use the camera video stream for guide frame delivery instead of repeated single "
+                                   "exposures. Each guide frame is the latest stream frame at the configured exposure "
+                                   "time. Reduces USB overhead on cameras that reset USB per exposure."));
+        gbs->Add(streamlatest, POS(pos, 0), SPAN(1, 2), sizerTextFlags, border);
     }
 
     ++pos;
@@ -196,6 +204,8 @@ void INDIConfig::UpdateControlStates()
             forcevideo->Enable(true);
             forceexposure->SetValue(INDIForceExposure);
             forceexposure->Enable(!INDIForceVideo);
+            streamlatest->SetValue(INDIStreamLatest);
+            streamlatest->Enable(!INDIForceVideo);
         }
         guiBtn->Enable(true);
 
@@ -219,6 +229,8 @@ void INDIConfig::UpdateControlStates()
             forcevideo->Enable(false);
             forceexposure->SetValue(false);
             forceexposure->Enable(false);
+            streamlatest->SetValue(false);
+            streamlatest->Enable(false);
         }
         guiBtn->Enable(false);
         okBtn->Enable(false);
@@ -294,9 +306,11 @@ void INDIConfig::OnVerboseChecked(wxCommandEvent& evt)
 void INDIConfig::OnForceVideoChecked(wxCommandEvent& evt)
 {
     forceexposure->Enable(!evt.IsChecked());
+    streamlatest->Enable(!evt.IsChecked());
     if (evt.IsChecked())
     {
         forceexposure->SetValue(false);
+        streamlatest->SetValue(false);
     }
 }
 
@@ -450,6 +464,7 @@ void INDIConfig::SaveSettings()
     {
         INDIForceVideo = forcevideo->GetValue();
         INDIForceExposure = forceexposure->GetValue();
+        INDIStreamLatest = streamlatest->GetValue();
         INDIDevCCD = ccd->GetSelection();
     }
 }
